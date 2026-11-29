@@ -302,66 +302,7 @@ with tabs[2]:
         "у аналогов не подменяются вымышленными значениями."
     )
 
-# ----------------------------- TAB 4 ----------------------------------
-with tabs[3]:
-    st.subheader("Влияние дозировки масла на пищевую ценность")
-    st.write(
-        "Сценарный материальный баланс: при изменении масла количество воды "
-        "корректируется так, чтобы масса рецептуры оставалась 1000 г. "
-        "Для ориентировочного расчёта принято, что остальные ингредиенты дают "
-        "около 46 г жира на 1 кг; это допущение нужно уточнить по спецификациям сырья."
-    )
-    oil_values = np.arange(200, 301, 10)
-    fat_values = (oil_values + 46) / 10
-    kcal_values = [
-        energy_kcal(OUR["protein"], f, OUR["available_carbs"], OUR["fiber"])
-        for f in fat_values
-    ]
-    water_values = 706 - oil_values
-    sens = pd.DataFrame({
-        "Масло, г/кг": oil_values,
-        "Вода, г/кг": water_values,
-        "Жиры, г/100 г": fat_values,
-        "Энергия, ккал/100 г": kcal_values,
-    })
-    fig = make_subplots(specs=[[{"secondary_y": True}]])
-    fig.add_trace(go.Scatter(x=sens["Масло, г/кг"], y=sens["Жиры, г/100 г"],
-                             mode="lines+markers", name="Жиры, г/100 г"), secondary_y=False)
-    fig.add_trace(go.Scatter(x=sens["Масло, г/кг"], y=sens["Энергия, ккал/100 г"],
-                             mode="lines+markers", name="Ккал/100 г"), secondary_y=True)
-    fig.add_vline(x=250, line_dash="dash", line_color="red", annotation_text="Текущая рецептура")
-    fig.update_yaxes(title_text="Жиры, г/100 г", secondary_y=False)
-    fig.update_yaxes(title_text="Энергия, ккал/100 г", secondary_y=True)
-    fig.update_xaxes(title_text="Растительное масло, г на 1 кг")
-    fig.update_layout(height=480, title="Расчётный сценарий при компенсации масла водой")
-    st.plotly_chart(fig, use_container_width=True)
-    st.dataframe(sens.round(1), hide_index=True, use_container_width=True)
 
-    st.subheader("Текущая рецептура")
-    recipe = pd.DataFrame([
-        ("Масло растительное рафинированное", 250.0),
-        ("Вода питьевая", 456.0),
-        ("Яичный желток пастеризованный", 90.0),
-        ("Сыр Пармезан", 80.0),
-        ("Лимонный сок", 30.0),
-        ("Горчица готовая", 30.0),
-        ("Клетчатка цитрусовая", 20.0),
-        ("Сахар-песок", 10.0),
-        ("Соль поваренная", 12.0),
-        ("Уксус столовый 9%", 10.0),
-        ("Чеснок свежий", 10.0),
-        ("Перец чёрный молотый", 2.0),
-    ], columns=["Компонент", "г на 1 кг"])
-    st.dataframe(recipe, hide_index=True, use_container_width=True)
-    st.caption("Сумма рецептуры — 1000 г готового продукта. Загрузка при потерях 3% — 1030,93 г.")
-
-    st.subheader("Другие факторы рецептуры")
-    st.write(
-        "Влияние количества желтка, цитрусовой клетчатки и воды на стабильность "
-        "и консистенцию не моделируется численно без экспериментальных точек. "
-        "Для построения регрессий нужно провести серию опытов, измерив расслоение, "
-        "вязкость и консистенцию для каждого варианта рецептуры."
-    )
 
 # ----------------------------- TAB 5 ----------------------------------
 with tabs[4]:
@@ -408,35 +349,6 @@ with tabs[4]:
         "Не указывайте их на этикетке как срок годности."
     )
 
-# ----------------------------- TAB 6 ----------------------------------
-with tabs[5]:
-    st.subheader("Анализ чувствительности интегрального показателя Q")
-    _, _, base_q = build_quality_model(expert, GROUP_WEIGHTS)
-    sensitivity_rows = []
-    for group, weight in GROUP_WEIGHTS.items():
-        for label, multiplier in [("+30%", 1.3), ("−30%", 0.7)]:
-            changed = dict(GROUP_WEIGHTS)
-            changed[group] = max(0.000001, weight * multiplier)
-            changed = normalized_weights(changed)
-            _, _, q_changed = build_quality_model(expert, changed)
-            sensitivity_rows.append({
-                "Группа": group,
-                "Изменение веса": label,
-                "Изменение Q": q_changed - base_q,
-            })
-    sens_df = pd.DataFrame(sensitivity_rows)
-    fig = px.bar(
-        sens_df, x="Изменение Q", y="Группа", color="Изменение веса",
-        orientation="h", barmode="group",
-        title=f"Изменение Q при изменении одного веса на ±30% (база Q={base_q:.3f})",
-    )
-    fig.update_layout(height=470)
-    st.plotly_chart(fig, use_container_width=True)
-
-    st.caption(
-        "Анализ показывает чувствительность именно математической модели к выбранным весам. "
-        "Он не доказывает физическое влияние ингредиентов на качество."
-    )
 
 # ----------------------------- TAB 7 ----------------------------------
 with tabs[6]:
