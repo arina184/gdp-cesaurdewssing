@@ -304,52 +304,6 @@ with tabs[2]:
 
 
 
-# ----------------------------- TAB 5 ----------------------------------
-with tabs[4]:
-    st.subheader("Сценарная модель температурного влияния (Q10)")
-    st.warning(
-        "Это иллюстрация температурной зависимости скорости изменения выбранного "
-        "показателя качества. Она не устанавливает срок годности и не заменяет "
-        "ускоренные и реальные испытания стабильности и микробиологической безопасности."
-    )
-    col1, col2, col3 = st.columns(3)
-    t_ref = col1.slider("Температура базового сценария, °C", 0, 10, 4)
-    days_ref = col2.slider("Условное время до предельного изменения при базовой температуре, сут", 5, 90, 30)
-    q10 = col3.slider("Коэффициент Q10", 1.5, 4.0, 2.5, 0.1)
-
-    q_threshold = 0.8
-    k_ref = -np.log(q_threshold) / days_ref
-
-    def k_at_temp(temp):
-        return k_ref * q10 ** ((temp - t_ref) / 10.0)
-
-    times = np.linspace(0, 90, 300)
-    fig = go.Figure()
-    for temp in [2, 4, 10, 20, 25]:
-        fig.add_trace(go.Scatter(
-            x=times, y=np.exp(-k_at_temp(temp) * times),
-            mode="lines", name=f"{temp} °C",
-        ))
-    fig.add_hline(y=q_threshold, line_dash="dash", line_color="red",
-                  annotation_text="Условный порог q = 0,8")
-    fig.update_layout(
-        xaxis_title="Время, сутки", yaxis_title="Относительный показатель качества q(t)",
-        title="Иллюстративные кривые при разных температурах", height=470,
-    )
-    st.plotly_chart(fig, use_container_width=True)
-
-    scenario = pd.DataFrame([
-        {"Температура, °C": temp,
-         "Условное время до q=0,8, сут": round(-np.log(q_threshold) / k_at_temp(temp), 1)}
-        for temp in [2, 4, 10, 20, 25]
-    ])
-    st.dataframe(scenario, hide_index=True, use_container_width=True)
-    st.caption(
-        "Числа зависят от выбранных пользователем условных параметров Q10 и базового времени. "
-        "Не указывайте их на этикетке как срок годности."
-    )
-
-
 # ----------------------------- TAB 7 ----------------------------------
 with tabs[6]:
     st.subheader("Исходные данные и ограничения")
