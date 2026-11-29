@@ -1,151 +1,500 @@
-import streamlit as st
-import pandas as pd
-import math
-from pathlib import Path
+# -*- coding: utf-8 -*-
+"""
+Интерактивный дашборд качества соуса «Цезарь» Clean Label.
 
-# Set the title and favicon that appear in the Browser's tab bar.
+Установка:
+    pip install streamlit plotly pandas numpy
+
+Запуск:
+    streamlit run dashboard_caesar.py
+
+ВАЖНО:
+- КБЖУ разработанного соуса — предварительный расчёт по рецептуре.
+- Оценки органолептики и технологических свойств — экспертные/демонстрационные,
+  пока не заменены результатами испытаний.
+- Модель Q10 показывает сценарный прогноз и НЕ устанавливает срок годности.
+- Микробиологическая безопасность — самостоятельный критерий допуска партии,
+  а не показатель, который можно компенсировать интегральным Q.
+"""
+
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import streamlit as st
+
 st.set_page_config(
-    page_title='GDP dashboard',
-    page_icon=':earth_americas:', # This is an emoji shortcode. Could be a URL too.
+    page_title="Соус «Цезарь» Clean Label — дашборд",
+    page_icon="🥗",
+    layout="wide",
 )
 
-# -----------------------------------------------------------------------------
-# Declare some useful functions.
+# ----------------------------- ДАННЫЕ ---------------------------------
+# Для нашего соуса:
+# Б = 4,6 г; Ж = 29,6 г; усвояемые углеводы = 2,2 г;
+# пищевые волокна = 1,6 г; общие углеводы с учётом волокон = 3,8 г.
+# Энергия = 4*4,6 + 9*29,6 + 4*2,2 + 2*1,6 = 296,8 ккал.
+# Округлённо: 297 ккал / 1243 кДж на 100 г.
 
-@st.cache_data
-def get_gdp_data():
-    """Grab GDP data from a CSV file.
+OUR = {
+    "protein": 4.6,
+    "fat": 29.6,
+    "available_carbs": 2.2,
+    "fiber": 1.6,
+    "carbs_total": 3.8,
+    "kcal": 296.8,
+    "kj": 296.8 * 4.1868,
+}
 
-    This uses caching to avoid having to read the file every time. If we were
-    reading from an HTTP endpoint instead of a file, it's a good idea to set
-    a maximum age to the cache with the TTL argument: @st.cache_data(ttl='1d')
-    """
+# Аналоги: БЖУ и калорийность взяты из ранее собранных карточек товаров.
+# Пищевые волокна, pH, цена, срок хранения и экспертные оценки аналогов
+# не следует считать подтверждёнными, поэтому не используются как факты.
+ANALOGS = {
+    "Наш «Цезарь» Clean Label": {
+        "protein": 4.6, "fat": 29.6, "carbs": 3.8, "kcal": 297.0,
+        "fiber": 1.6, "source": "Расчёт по рецептуре; волокна по принятой спецификации сырья",
+    },
+    "ВкусВилл / ВАЛІТМО": {
+        "protein": 2.2, "fat": 55.0, "carbs": 3.8, "kcal": 519.0,
+        "fiber": np.nan, "source": "Карточка товара; клетчатка не указана",
+    },
+    "Kühne American Caesar": {
+        "protein": 1.2, "fat": 9.9, "carbs": 8.9, "kcal": 132.0,
+        "fiber": np.nan, "source": "Карточка товара; клетчатка не указана",
+    },
+}
 
-    # Instead of a CSV on disk, you could read from an HTTP endpoint here too.
-    DATA_FILENAME = Path(__file__).parent/'data/gdp_data.csv'
-    raw_gdp_df = pd.read_csv(DATA_FILENAME)
+DEFAULT_GROUP_WEIGHTS = {
+    "Органолептика": 0.30,
+    "Пищевая ценность": 0.20,
+    "Технологичность": 0.15,
+    "Экономика": 0.15,
+    "Дополнительные свойства": 0.20,
+}
 
-    MIN_YEAR = 1960
-    MAX_YEAR = 2022
+# Демонстрационные оценки. Обязательно заменить результатами дегустации,
+# лабораторных испытаний и калькуляции себестоимости.
+DEFAULT_EXPERT = {
+    "taste": 4.5,
+    "texture": 4.5,
+    "appearance": 5.0,
+    "color": 4.5,
+    "emulsion_stability": 4.0,
+    "uniformity": 5.0,
+    "cost_per_kg": 350.0,
+    "shelf_days_scenario": 30.0,
+    "clean_label_score": 5.0,
+}
 
-    # The data above has columns like:
-    # - Country Name
-    # - Country Code
-    # - [Stuff I don't care about]
-    # - GDP for 1960
-    # - GDP for 1961
-    # - GDP for 1962
-    # - ...
-    # - GDP for 2022
-    #
-    # ...but I want this instead:
-    # - Country Name
-    # - Country Code
-    # - Year
-    # - GDP
-    #
-    # So let's pivot all those year-columns into two: Year and GDP
-    gdp_df = raw_gdp_df.melt(
-        ['Country Code'],
-        [str(x) for x in range(MIN_YEAR, MAX_YEAR + 1)],
-        'Year',
-        'GDP',
+# ----------------------------- ФУНКЦИИ --------------------------------
+def clamp01(value):
+    return float(np.clip(value, 0.0, 1.0))
+
+
+def q_positive(value, target):
+    """Чем больше показатель, тем выше оценка; нормировка к целевому уровню."""
+    if target <= 0:
+        return 0.0
+    return clamp01(value / target)
+
+
+def q_negative(value, reference):
+    """Чем меньше показатель, тем выше оценка относительно выбранного ориентира."""
+    if value <= 0:
+        return 1.0
+    return clamp01(reference / value)
+
+
+def q_optimum(value, optimum, tolerance):
+    if tolerance <= 0:
+        return 1.0 if value == optimum else 0.0
+    return clamp01(1.0 - abs(value - optimum) / tolerance)
+
+
+def normalized_weights(raw_weights):
+    total = sum(max(0.0, float(v)) for v in raw_weights.values())
+    if total <= 0:
+        n = len(raw_weights)
+        return {k: 1.0 / n for k in raw_weights}
+    return {k: max(0.0, float(v)) / total for k, v in raw_weights.items()}
+
+
+def build_quality_model(expert, weights):
+    """Упрощённая учебная модель; значения q являются нормированными оценками."""
+    rows = [
+        ("Органолептика", "Вкус и аромат", expert["taste"] / 5.0, 0.40),
+        ("Органолептика", "Консистенция", expert["texture"] / 5.0, 0.30),
+        ("Органолептика", "Внешний вид", expert["appearance"] / 5.0, 0.20),
+        ("Органолептика", "Цвет", expert["color"] / 5.0, 0.10),
+        ("Пищевая ценность", "Белок", q_positive(OUR["protein"], 5.0), 0.35),
+        ("Пищевая ценность", "Жир (ориентир 30 г/100 г)", q_optimum(OUR["fat"], 30.0, 30.0), 0.25),
+        ("Пищевая ценность", "Энергетическая ценность", q_negative(OUR["kcal"], 350.0), 0.20),
+        ("Пищевая ценность", "Пищевые волокна", q_positive(OUR["fiber"], 2.0), 0.20),
+        ("Технологичность", "Стабильность эмульсии", expert["emulsion_stability"] / 5.0, 0.60),
+        ("Технологичность", "Однородность", expert["uniformity"] / 5.0, 0.40),
+        ("Экономика", "Себестоимость", q_negative(expert["cost_per_kg"], 400.0), 1.00),
+        ("Дополнительные свойства", "Clean Label-профиль", expert["clean_label_score"] / 5.0, 1.00),
+    ]
+    df = pd.DataFrame(rows, columns=["Группа", "Показатель", "q", "Вес внутри группы"])
+    df["q"] = df["q"].clip(0, 1)
+    group_scores = {}
+    for group, part in df.groupby("Группа", sort=False):
+        w = part["Вес внутри группы"].to_numpy(dtype=float)
+        w = w / w.sum()
+        group_scores[group] = float(np.sum(w * part["q"].to_numpy(dtype=float)))
+    q_total = sum(weights[g] * group_scores[g] for g in weights)
+    return df, group_scores, float(q_total)
+
+
+def energy_kcal(protein, fat, available_carbs, fiber):
+    return 4 * protein + 9 * fat + 4 * available_carbs + 2 * fiber
+
+
+# ----------------------------- SIDEBAR --------------------------------
+st.sidebar.header("Настройки модели")
+st.sidebar.caption("Изменяйте веса групп и экспертные/измеренные показатели.")
+
+raw_weights = {}
+for group, default in DEFAULT_GROUP_WEIGHTS.items():
+    raw_weights[group] = st.sidebar.slider(
+        f"Вес: {group}", 0.0, 0.6, float(default), 0.01,
+        key=f"weight_{group}",
+    )
+GROUP_WEIGHTS = normalized_weights(raw_weights)
+
+st.sidebar.markdown("**Нормированные веса**")
+st.sidebar.dataframe(
+    pd.DataFrame({"Группа": list(GROUP_WEIGHTS), "Вес": list(GROUP_WEIGHTS.values())}),
+    hide_index=True,
+    use_container_width=True,
+)
+
+st.sidebar.divider()
+st.sidebar.subheader("Показатели для модели")
+st.sidebar.caption("Пока нет результатов испытаний, оставьте демонстрационные значения.")
+expert = {
+    "taste": st.sidebar.slider("Вкус и аромат, баллы", 1.0, 5.0, 4.5, 0.1),
+    "texture": st.sidebar.slider("Консистенция, баллы", 1.0, 5.0, 4.5, 0.1),
+    "appearance": st.sidebar.slider("Внешний вид, баллы", 1.0, 5.0, 5.0, 0.1),
+    "color": st.sidebar.slider("Цвет, баллы", 1.0, 5.0, 4.5, 0.1),
+    "emulsion_stability": st.sidebar.slider("Стабильность эмульсии, баллы", 1.0, 5.0, 4.0, 0.1),
+    "uniformity": st.sidebar.slider("Однородность, баллы", 1.0, 5.0, 5.0, 0.1),
+    "cost_per_kg": st.sidebar.number_input("Расчётная себестоимость, руб./кг", 1.0, 10000.0, 350.0, 10.0),
+    "shelf_days_scenario": st.sidebar.number_input("Сценарный срок, суток", 1.0, 365.0, 30.0, 1.0),
+    "clean_label_score": 5.0,
+}
+
+# ----------------------------- HEADER ---------------------------------
+st.title("🥗 Интерактивный дашборд соуса «Цезарь» Clean Label")
+st.caption(
+    "КБЖУ · квалиметрическая модель · сравнение с аналогами · "
+    "чувствительность рецептуры · сценарная оценка хранения"
+)
+
+st.warning(
+    "Расчётный учебный прототип. КБЖУ разработанного соуса рассчитаны по рецептуре. "
+    "Экспертные оценки, сценарная себестоимость и прогноз хранения не являются "
+    "результатами лабораторных испытаний или подтверждённым сроком годности."
+)
+
+tabs = st.tabs([
+    "КБЖУ",
+    "Квалиметрическая модель",
+    "Сравнение с аналогами",
+    "Влияние рецептуры",
+    "Сценарий хранения",
+    "Чувствительность",
+    "Исходные данные",
+])
+
+# ----------------------------- TAB 1 ----------------------------------
+with tabs[0]:
+    st.subheader("Пищевая и энергетическая ценность")
+    a, b, c, d = st.columns(4)
+    a.metric("Белки", "4,6 г", "на 100 г")
+    b.metric("Жиры", "29,6 г", "на 100 г")
+    c.metric("Углеводы всего", "3,8 г", "на 100 г")
+    d.metric("Энергетическая ценность", "297 ккал", "≈ 1243 кДж")
+
+    st.caption(
+        "В составе 3,8 г углеводов учтены 2,2 г усвояемых углеводов и "
+        "1,6 г пищевых волокон. В энергетическом расчёте пищевые волокна "
+        "учтены отдельно по коэффициенту 2 ккал/г."
     )
 
-    # Convert years from string to integers
-    gdp_df['Year'] = pd.to_numeric(gdp_df['Year'])
+    portion = st.slider("Масса порции, г", 10, 200, 30, 5, key="portion")
+    factor = portion / 100
+    portion_df = pd.DataFrame({
+        "Показатель": ["Белки", "Жиры", "Усвояемые углеводы", "Пищевые волокна", "Углеводы всего", "Энергия"],
+        f"На {portion} г": [
+            OUR["protein"] * factor,
+            OUR["fat"] * factor,
+            OUR["available_carbs"] * factor,
+            OUR["fiber"] * factor,
+            OUR["carbs_total"] * factor,
+            OUR["kcal"] * factor,
+        ],
+        "Единица": ["г", "г", "г", "г", "г", "ккал"],
+    })
+    st.dataframe(portion_df.round(2), hide_index=True, use_container_width=True)
 
-    return gdp_df
+    energy_parts = pd.DataFrame({
+        "Компонент": ["Белки", "Жиры", "Усвояемые углеводы", "Пищевые волокна"],
+        "Энергия, ккал": [
+            4 * OUR["protein"],
+            9 * OUR["fat"],
+            4 * OUR["available_carbs"],
+            2 * OUR["fiber"],
+        ],
+    })
+    fig = px.pie(
+        energy_parts, names="Компонент", values="Энергия, ккал", hole=0.48,
+        title="Вклад компонентов в энергетическую ценность",
+    )
+    fig.update_layout(height=420)
+    st.plotly_chart(fig, use_container_width=True)
 
-gdp_df = get_gdp_data()
+    st.markdown("**Расчёт энергетической ценности**")
+    st.latex(r"E = 4Б + 9Ж + 4У_{\mathrm{усв.}} + 2ПВ")
+    st.write("E = 4 × 4,6 + 9 × 29,6 + 4 × 2,2 + 2 × 1,6 = 296,8 ≈ 297 ккал.")
 
-# -----------------------------------------------------------------------------
-# Draw the actual page
-
-# Set the title that appears at the top of the page.
-'''
-# :earth_americas: GDP dashboard
-
-Browse GDP data from the [World Bank Open Data](https://data.worldbank.org/) website. As you'll
-notice, the data only goes to 2022 right now, and datapoints for certain years are often missing.
-But it's otherwise a great (and did I mention _free_?) source of data.
-'''
-
-# Add some spacing
-''
-''
-
-min_value = gdp_df['Year'].min()
-max_value = gdp_df['Year'].max()
-
-from_year, to_year = st.slider(
-    'Which years are you interested in?',
-    min_value=min_value,
-    max_value=max_value,
-    value=[min_value, max_value])
-
-countries = gdp_df['Country Code'].unique()
-
-if not len(countries):
-    st.warning("Select at least one country")
-
-selected_countries = st.multiselect(
-    'Which countries would you like to view?',
-    countries,
-    ['DEU', 'FRA', 'GBR', 'BRA', 'MEX', 'JPN'])
-
-''
-''
-''
-
-# Filter the data
-filtered_gdp_df = gdp_df[
-    (gdp_df['Country Code'].isin(selected_countries))
-    & (gdp_df['Year'] <= to_year)
-    & (from_year <= gdp_df['Year'])
-]
-
-st.header('GDP over time', divider='gray')
-
-''
-
-st.line_chart(
-    filtered_gdp_df,
-    x='Year',
-    y='GDP',
-    color='Country Code',
-)
-
-''
-''
-
-
-first_year = gdp_df[gdp_df['Year'] == from_year]
-last_year = gdp_df[gdp_df['Year'] == to_year]
-
-st.header(f'GDP in {to_year}', divider='gray')
-
-''
-
-cols = st.columns(4)
-
-for i, country in enumerate(selected_countries):
-    col = cols[i % len(cols)]
-
-    with col:
-        first_gdp = first_year[first_year['Country Code'] == country]['GDP'].iat[0] / 1000000000
-        last_gdp = last_year[last_year['Country Code'] == country]['GDP'].iat[0] / 1000000000
-
-        if math.isnan(first_gdp):
-            growth = 'n/a'
-            delta_color = 'off'
-        else:
-            growth = f'{last_gdp / first_gdp:,.2f}x'
-            delta_color = 'normal'
-
-        st.metric(
-            label=f'{country} GDP',
-            value=f'{last_gdp:,.0f}B',
-            delta=growth,
-            delta_color=delta_color
+# ----------------------------- TAB 2 ----------------------------------
+with tabs[1]:
+    st.subheader("Квалиметрическая модель")
+    dfq, group_scores, Q = build_quality_model(expert, GROUP_WEIGHTS)
+    left, right = st.columns([1.2, 1])
+    with left:
+        st.markdown("**Единичные показатели и нормированные оценки q**")
+        st.dataframe(dfq.round(3), hide_index=True, use_container_width=True)
+    with right:
+        gsdf = pd.DataFrame({"Группа": list(group_scores), "Оценка": list(group_scores.values())})
+        fig = px.bar(
+            gsdf, x="Группа", y="Оценка", color="Оценка",
+            color_continuous_scale="RdYlGn", range_y=[0, 1],
+            title="Комплексные оценки по группам",
         )
+        fig.update_layout(height=400, showlegend=False)
+        st.plotly_chart(fig, use_container_width=True)
+
+    st.metric("Интегральный показатель Q (учебная модель)", f"{Q:.3f}")
+    st.caption(
+        "Q — условная сводная оценка по выбранным весам и шкалам. "
+        "Она не подтверждает безопасность продукта и не заменяет критерии допуска партии."
+    )
+
+    st.subheader("Отдельный барьер безопасности")
+    measured_ph = st.number_input("Измеренный pH готового соуса", min_value=2.0, max_value=7.0, value=4.4, step=0.01)
+    micro_pass = st.checkbox("Микробиологические испытания партии соответствуют установленным критериям", value=False)
+    ph_pass = measured_ph <= 4.4
+    if ph_pass and micro_pass:
+        st.success("По двум введённым признакам партия проходит предварительный экран. Это не заменяет полный план HACCP.")
+    else:
+        st.error(
+            "Партия не должна считаться допущенной автоматически: "
+            + ("pH выше целевого значения 4,4. " if not ph_pass else "")
+            + ("Нет подтверждения соответствия микробиологических испытаний. " if not micro_pass else "")
+        )
+    st.caption(
+        "pH ≤ 4,4 — проектная целевая характеристика рецептуры, которую необходимо подтвердить. "
+        "Кислотность сама по себе не доказывает уничтожение патогенов."
+    )
+
+# ----------------------------- TAB 3 ----------------------------------
+with tabs[2]:
+    st.subheader("Сравнение пищевого профиля с рыночными аналогами")
+    comp = pd.DataFrame([
+        {"Продукт": name, "Белки, г": v["protein"], "Жиры, г": v["fat"],
+         "Углеводы, г": v["carbs"], "Ккал": v["kcal"], "Источник": v["source"]}
+        for name, v in ANALOGS.items()
+    ])
+    st.dataframe(comp, hide_index=True, use_container_width=True)
+
+    metric = st.selectbox("Показатель для диаграммы", ["Белки, г", "Жиры, г", "Углеводы, г", "Ккал"])
+    fig = px.bar(comp, x="Продукт", y=metric, color="Продукт", text_auto=".1f",
+                 title=f"{metric} на 100 г продукта")
+    fig.update_layout(height=430, showlegend=False)
+    st.plotly_chart(fig, use_container_width=True)
+
+    st.info(
+        "Сравнение отражает только опубликованные показатели пищевой ценности. "
+        "Нельзя делать вывод, что продукт в целом лучше по качеству: рецептуры, "
+        "назначение и сенсорные свойства отличаются. Неуказанные показатели клетчатки "
+        "у аналогов не подменяются вымышленными значениями."
+    )
+
+# ----------------------------- TAB 4 ----------------------------------
+with tabs[3]:
+    st.subheader("Влияние дозировки масла на пищевую ценность")
+    st.write(
+        "Сценарный материальный баланс: при изменении масла количество воды "
+        "корректируется так, чтобы масса рецептуры оставалась 1000 г. "
+        "Для ориентировочного расчёта принято, что остальные ингредиенты дают "
+        "около 46 г жира на 1 кг; это допущение нужно уточнить по спецификациям сырья."
+    )
+    oil_values = np.arange(200, 301, 10)
+    fat_values = (oil_values + 46) / 10
+    kcal_values = [
+        energy_kcal(OUR["protein"], f, OUR["available_carbs"], OUR["fiber"])
+        for f in fat_values
+    ]
+    water_values = 706 - oil_values
+    sens = pd.DataFrame({
+        "Масло, г/кг": oil_values,
+        "Вода, г/кг": water_values,
+        "Жиры, г/100 г": fat_values,
+        "Энергия, ккал/100 г": kcal_values,
+    })
+    fig = make_subplots(specs=[[{"secondary_y": True}]])
+    fig.add_trace(go.Scatter(x=sens["Масло, г/кг"], y=sens["Жиры, г/100 г"],
+                             mode="lines+markers", name="Жиры, г/100 г"), secondary_y=False)
+    fig.add_trace(go.Scatter(x=sens["Масло, г/кг"], y=sens["Энергия, ккал/100 г"],
+                             mode="lines+markers", name="Ккал/100 г"), secondary_y=True)
+    fig.add_vline(x=250, line_dash="dash", line_color="red", annotation_text="Текущая рецептура")
+    fig.update_yaxes(title_text="Жиры, г/100 г", secondary_y=False)
+    fig.update_yaxes(title_text="Энергия, ккал/100 г", secondary_y=True)
+    fig.update_xaxes(title_text="Растительное масло, г на 1 кг")
+    fig.update_layout(height=480, title="Расчётный сценарий при компенсации масла водой")
+    st.plotly_chart(fig, use_container_width=True)
+    st.dataframe(sens.round(1), hide_index=True, use_container_width=True)
+
+    st.subheader("Текущая рецептура")
+    recipe = pd.DataFrame([
+        ("Масло растительное рафинированное", 250.0),
+        ("Вода питьевая", 456.0),
+        ("Яичный желток пастеризованный", 90.0),
+        ("Сыр Пармезан", 80.0),
+        ("Лимонный сок", 30.0),
+        ("Горчица готовая", 30.0),
+        ("Клетчатка цитрусовая", 20.0),
+        ("Сахар-песок", 10.0),
+        ("Соль поваренная", 12.0),
+        ("Уксус столовый 9%", 10.0),
+        ("Чеснок свежий", 10.0),
+        ("Перец чёрный молотый", 2.0),
+    ], columns=["Компонент", "г на 1 кг"])
+    st.dataframe(recipe, hide_index=True, use_container_width=True)
+    st.caption("Сумма рецептуры — 1000 г готового продукта. Загрузка при потерях 3% — 1030,93 г.")
+
+    st.subheader("Другие факторы рецептуры")
+    st.write(
+        "Влияние количества желтка, цитрусовой клетчатки и воды на стабильность "
+        "и консистенцию не моделируется численно без экспериментальных точек. "
+        "Для построения регрессий нужно провести серию опытов, измерив расслоение, "
+        "вязкость и консистенцию для каждого варианта рецептуры."
+    )
+
+# ----------------------------- TAB 5 ----------------------------------
+with tabs[4]:
+    st.subheader("Сценарная модель температурного влияния (Q10)")
+    st.warning(
+        "Это иллюстрация температурной зависимости скорости изменения выбранного "
+        "показателя качества. Она не устанавливает срок годности и не заменяет "
+        "ускоренные и реальные испытания стабильности и микробиологической безопасности."
+    )
+    col1, col2, col3 = st.columns(3)
+    t_ref = col1.slider("Температура базового сценария, °C", 0, 10, 4)
+    days_ref = col2.slider("Условное время до предельного изменения при базовой температуре, сут", 5, 90, 30)
+    q10 = col3.slider("Коэффициент Q10", 1.5, 4.0, 2.5, 0.1)
+
+    q_threshold = 0.8
+    k_ref = -np.log(q_threshold) / days_ref
+
+    def k_at_temp(temp):
+        return k_ref * q10 ** ((temp - t_ref) / 10.0)
+
+    times = np.linspace(0, 90, 300)
+    fig = go.Figure()
+    for temp in [2, 4, 10, 20, 25]:
+        fig.add_trace(go.Scatter(
+            x=times, y=np.exp(-k_at_temp(temp) * times),
+            mode="lines", name=f"{temp} °C",
+        ))
+    fig.add_hline(y=q_threshold, line_dash="dash", line_color="red",
+                  annotation_text="Условный порог q = 0,8")
+    fig.update_layout(
+        xaxis_title="Время, сутки", yaxis_title="Относительный показатель качества q(t)",
+        title="Иллюстративные кривые при разных температурах", height=470,
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+    scenario = pd.DataFrame([
+        {"Температура, °C": temp,
+         "Условное время до q=0,8, сут": round(-np.log(q_threshold) / k_at_temp(temp), 1)}
+        for temp in [2, 4, 10, 20, 25]
+    ])
+    st.dataframe(scenario, hide_index=True, use_container_width=True)
+    st.caption(
+        "Числа зависят от выбранных пользователем условных параметров Q10 и базового времени. "
+        "Не указывайте их на этикетке как срок годности."
+    )
+
+# ----------------------------- TAB 6 ----------------------------------
+with tabs[5]:
+    st.subheader("Анализ чувствительности интегрального показателя Q")
+    _, _, base_q = build_quality_model(expert, GROUP_WEIGHTS)
+    sensitivity_rows = []
+    for group, weight in GROUP_WEIGHTS.items():
+        for label, multiplier in [("+30%", 1.3), ("−30%", 0.7)]:
+            changed = dict(GROUP_WEIGHTS)
+            changed[group] = max(0.000001, weight * multiplier)
+            changed = normalized_weights(changed)
+            _, _, q_changed = build_quality_model(expert, changed)
+            sensitivity_rows.append({
+                "Группа": group,
+                "Изменение веса": label,
+                "Изменение Q": q_changed - base_q,
+            })
+    sens_df = pd.DataFrame(sensitivity_rows)
+    fig = px.bar(
+        sens_df, x="Изменение Q", y="Группа", color="Изменение веса",
+        orientation="h", barmode="group",
+        title=f"Изменение Q при изменении одного веса на ±30% (база Q={base_q:.3f})",
+    )
+    fig.update_layout(height=470)
+    st.plotly_chart(fig, use_container_width=True)
+
+    st.caption(
+        "Анализ показывает чувствительность именно математической модели к выбранным весам. "
+        "Он не доказывает физическое влияние ингредиентов на качество."
+    )
+
+# ----------------------------- TAB 7 ----------------------------------
+with tabs[6]:
+    st.subheader("Исходные данные и ограничения")
+    st.markdown("**Расчётные показатели разработанного соуса на 100 г**")
+    st.dataframe(pd.DataFrame([
+        ("Белки", OUR["protein"], "г"),
+        ("Жиры", OUR["fat"], "г"),
+        ("Усвояемые углеводы", OUR["available_carbs"], "г"),
+        ("Пищевые волокна", OUR["fiber"], "г"),
+        ("Углеводы всего", OUR["carbs_total"], "г"),
+        ("Энергия", OUR["kcal"], "ккал"),
+        ("Энергия", OUR["kj"], "кДж"),
+    ], columns=["Показатель", "Значение", "Единица"]).round(2),
+    hide_index=True, use_container_width=True)
+
+    st.markdown("**Что необходимо подтвердить экспериментально**")
+    for item in [
+        "Фактические КБЖУ — по спецификациям сырья и/или лабораторному анализу.",
+        "Содержание пищевых волокон — по спецификации конкретной цитрусовой клетчатки.",
+        "pH готового соуса и его изменение в течение хранения.",
+        "Стабильность эмульсии, вязкость и отсутствие синерезиса.",
+        "Микробиологические показатели и безопасность продукта.",
+        "Срок годности в выбранной пластиковой чашечке при заданной температуре.",
+        "Органолептические оценки — по результатам дегустационной комиссии.",
+        "Себестоимость — по актуальным закупочным ценам и производственным затратам.",
+    ]:
+        st.markdown(f"- {item}")
+
+    st.markdown("**Формулы модели**")
+    st.latex(r"q_{+} = \\min\\left(1,\\frac{P}{P_{\\mathrm{цель}}}\\right)")
+    st.latex(r"q_{-} = \\min\\left(1,\\frac{P_{\\mathrm{ориентир}}}{P}\\right)")
+    st.latex(r"Q = \\sum_i W_i Q_i,\\qquad \\sum_i W_i=1")
+
+st.divider()
+st.caption(
+    "Учебный прототип для проекта соуса «Цезарь» Clean Label. "
+    "Перед использованием результатов в технологическом регламенте или маркировке "
+    "необходимы подтверждающие испытания."
+)
